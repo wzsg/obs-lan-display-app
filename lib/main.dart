@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:bonsoir/bonsoir.dart';
 import 'package:flutter/material.dart';
@@ -91,6 +92,12 @@ class _DisplayScreenState extends State<DisplayScreen>
   RTCPeerConnection? _pc;
   MediaStream? _remoteStream;
   DiscoveredServer? _activeServer;
+  Uri? _activeWhepResourceUri;
+  int _connGeneration = 0;
+  final String _clientInstanceId = List<int>.generate(
+    8,
+    (_) => Random.secure().nextInt(256),
+  ).map((b) => b.toRadixString(16).padLeft(2, '0')).join();
   StageState _stage = StageState.searching;
   String _statusText = '正在局域网通过 mDNS 搜索桌面端...';
 
@@ -344,6 +351,7 @@ class _DisplayScreenState extends State<DisplayScreen>
     _reconnectTimer?.cancel();
 
     await _closePeerConnection();
+    final int myGen = ++_connGeneration;
 
     if (!_disposed) {
       setState(() {
@@ -375,6 +383,9 @@ class _DisplayScreenState extends State<DisplayScreen>
 
       final gatherCompleter = Completer<void>();
       pc.onIceGatheringState = (RTCIceGatheringState state) {
+        if (_disposed || myGen != _connGeneration || !identical(pc, _pc)) {
+          return;
+        }
         if (state == RTCIceGatheringState.RTCIceGatheringStateComplete &&
             !gatherCompleter.isCompleted) {
           gatherCompleter.complete();
@@ -382,7 +393,9 @@ class _DisplayScreenState extends State<DisplayScreen>
       };
 
       pc.onTrack = (RTCTrackEvent event) {
-        if (_disposed) return;
+        if (_disposed || myGen != _connGeneration || !identical(pc, _pc)) {
+          return;
+        }
         if (event.track.kind == 'audio') {
           event.track.enabled = !_audioMuted;
         }
@@ -397,7 +410,9 @@ class _DisplayScreenState extends State<DisplayScreen>
           });
         } else if (event.track.kind == 'video') {
           createLocalMediaStream('remote').then((ms) {
-            if (_disposed) return;
+            if (_disposed || myGen != _connGeneration || !identical(pc, _pc)) {
+              return;
+            }
             ms.addTrack(event.track);
             _remoteStream = ms;
             setState(() {
@@ -408,8 +423,10 @@ class _DisplayScreenState extends State<DisplayScreen>
       };
 
       pc.onIceConnectionState = (RTCIceConnectionState state) {
-        if (_disposed) return;
-        debugPrint('WHEP ICE state: $state');
+        if (_disposed || myGen != _connGeneration || !identical(pc, _pc)) {
+          return;
+        }
+        debugPrint('WHEP ICE state (gen=$myGen): $state');
         if (state == RTCIceConnectionState.RTCIceConnectionStateConnected ||
             state == RTCIceConnectionState.RTCIceConnectionStateCompleted) {
           setState(() {
@@ -420,7 +437,7 @@ class _DisplayScreenState extends State<DisplayScreen>
               _statusText = '已连接 ${server.name} · 等待 OBS 推流画面...';
             }
           });
-          _startServerInfoPolling(server);
+          _startServerInfoPolling(server, myGen);
         } else if (state == RTCIceConnectionState.RTCIceConnectionStateFailed ||
             state == RTCIceConnectionState.RTCIceConnectionStateDisconnected ||
             state == RTCIceConnectionState.RTCIceConnectionStateClosed) {
@@ -442,13 +459,26 @@ class _DisplayScreenState extends State<DisplayScreen>
       final res = await http
           .post(
             server.whepUri,
-            headers: {'Content-Type': 'application/sdp'},
+            headers: {
+              'Content-Type': 'application/sdp',
+              'X-Viewer-Client-Id': _clientInstanceId,
+            },
             body: offerSdp,
           )
           .timeout(const Duration(seconds: 4));
 
       if (res.statusCode != 200 && res.statusCode != 201) {
         throw Exception('WHEP HTTP ${res.statusCode}');
+      }
+
+      final location = res.headers['location'];
+      if (location != null && location.isNotEmpty) {
+        _activeWhepResourceUri = server.whepUri.resolve(location);
+      }
+
+      if (_disposed || myGen != _connGeneration) {
+        await _closePeerConnection();
+        return;
       }
 
       await pc.setRemoteDescription(RTCSessionDescription(res.body, 'answer'));
@@ -460,22 +490,28 @@ class _DisplayScreenState extends State<DisplayScreen>
       }
     } catch (e) {
       debugPrint('Connect WHEP failed: $e');
-      _scheduleReconnect(server, '连接桌面端失败，正在重试...');
+      if (myGen == _connGeneration) {
+        _scheduleReconnect(server, '连接桌面端失败，正在重试...');
+      }
     } finally {
       _isConnecting = false;
     }
   }
 
-  void _startServerInfoPolling(DiscoveredServer server) {
+  void _startServerInfoPolling(DiscoveredServer server, int gen) {
     _infoPollTimer?.cancel();
-    _pollServerInfoOnce(server);
+    _pollServerInfoOnce(server, gen);
     _infoPollTimer = Timer.periodic(const Duration(seconds: 2), (_) {
-      _pollServerInfoOnce(server);
+      _pollServerInfoOnce(server, gen);
     });
   }
 
-  Future<void> _pollServerInfoOnce(DiscoveredServer server) async {
-    if (_disposed || _activeServer?.key != server.key) return;
+  Future<void> _pollServerInfoOnce(DiscoveredServer server, int gen) async {
+    if (_disposed ||
+        gen != _connGeneration ||
+        _activeServer?.key != server.key) {
+      return;
+    }
     try {
       final res = await http
           .get(server.infoUri)
@@ -517,7 +553,9 @@ class _DisplayScreenState extends State<DisplayScreen>
         });
       }
     } catch (_) {
-      _scheduleReconnect(server, '桌面服务端断开，正在重连...');
+      if (gen == _connGeneration) {
+        _scheduleReconnect(server, '桌面服务端断开，正在重连...');
+      }
     }
   }
 
@@ -686,14 +724,31 @@ class _DisplayScreenState extends State<DisplayScreen>
   }
 
   Future<void> _closePeerConnection() async {
+    _connGeneration++;
     _infoPollTimer?.cancel();
     try {
       _renderer.srcObject = null;
     } catch (_) {}
+
+    final oldSessionUri = _activeWhepResourceUri;
+    _activeWhepResourceUri = null;
+    if (oldSessionUri != null) {
+      unawaited(
+        http
+            .delete(oldSessionUri)
+            .timeout(const Duration(seconds: 2))
+            .then<void>((_) {}, onError: (_) {}),
+      );
+    }
+
     final oldPc = _pc;
     _pc = null;
     _remoteStream = null;
     if (oldPc != null) {
+      // Detach callbacks BEFORE closing so async Closed state never triggers a spurious reconnect!
+      oldPc.onIceConnectionState = null;
+      oldPc.onTrack = null;
+      oldPc.onIceGatheringState = null;
       try {
         await oldPc.close();
       } catch (_) {}
