@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:http/http.dart' as http;
+import 'package:obs_lan_display/updater.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
@@ -45,7 +46,7 @@ class DiscoveredServer {
   final String host;
   final int port;
   final String whepPath;
-  final String source; // 'mDNS' | '模拟器直连' | '历史/手动'
+  final String source;
 
   const DiscoveredServer({
     required this.name,
@@ -58,6 +59,8 @@ class DiscoveredServer {
   String get key => '$host:$port';
   Uri get whepUri => Uri.parse('http://$host:$port$whepPath');
   Uri get infoUri => Uri.parse('http://$host:$port/api/info');
+  Uri get applyDesktopUpdateUri =>
+      Uri.parse('http://$host:$port/api/update/apply');
 }
 
 enum StageState {
@@ -78,6 +81,7 @@ class DisplayScreen extends StatefulWidget {
 class _DisplayScreenState extends State<DisplayScreen>
     with WidgetsBindingObserver {
   final RTCVideoRenderer _renderer = RTCVideoRenderer();
+  final AppAutoUpdater _appUpdater = AppAutoUpdater();
   bool _rendererReady = false;
 
   BonsoirDiscovery? _mdnsDiscovery;
@@ -94,8 +98,12 @@ class _DisplayScreenState extends State<DisplayScreen>
   int _lastServerEpoch = -1;
   bool _hasVideoFrames = false;
 
-  bool _fillCover = false; // false = contain (完整比例), true = cover (无黑边铺满)
-  bool _audioMuted = true; // 默认静音避免与电脑音箱回声
+  ReadyAppUpdate? _readyAppUpdate;
+  String? _desktopUpdateReadyVersion;
+  bool _applyingDesktopUpdate = false;
+
+  bool _fillCover = false;
+  bool _audioMuted = true;
   bool _landscapeLocked = true;
   bool _showHud = true;
 
@@ -112,7 +120,23 @@ class _DisplayScreenState extends State<DisplayScreen>
     WidgetsBinding.instance.addObserver(this);
     _applyImmersiveAndOrientation();
     WakelockPlus.enable();
+    _appUpdater.readyUpdate.addListener(_onAppUpdateReady);
     _boot();
+  }
+
+  void _onAppUpdateReady() {
+    if (_disposed) return;
+    final update = _appUpdater.readyUpdate.value;
+    setState(() {
+      _readyAppUpdate = update;
+      if (update != null) {
+        // Reveal top HUD briefly (no modal blocking video!) so user sees 1-tap "立即更新"
+        _showHud = true;
+      }
+    });
+    if (update != null && _stage == StageState.playing) {
+      _scheduleHudAutoHide(delayMs: 6000);
+    }
   }
 
   Future<void> _boot() async {
@@ -134,6 +158,7 @@ class _DisplayScreenState extends State<DisplayScreen>
       _rendererReady = true;
     });
 
+    unawaited(_appUpdater.start());
     await _startMdnsDiscovery();
     _startFallbackProbes();
   }
@@ -159,6 +184,7 @@ class _DisplayScreenState extends State<DisplayScreen>
     if (state == AppLifecycleState.resumed) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
       WakelockPlus.enable();
+      _appUpdater.checkAndStageSilently();
     }
   }
 
@@ -199,7 +225,6 @@ class _DisplayScreenState extends State<DisplayScreen>
 
   void _onMdnsServiceResolved(BonsoirService service) {
     if (_disposed) return;
-    // Prefer IPv4 address from resolved service
     String? ipv4;
     for (final addr in service.hostAddresses) {
       final cleaned = addr.trim();
@@ -239,8 +264,6 @@ class _DisplayScreenState extends State<DisplayScreen>
     if (mounted) setState(() {});
   }
 
-  /// Automatically probes Android Emulator host bridge (`10.0.2.2:8080`) and any saved IP
-  /// so both physical phones (mDNS) and Android Emulators (SLIRP NAT) auto-connect with zero input.
   void _startFallbackProbes() {
     _probeOnce();
     _probeTimer?.cancel();
@@ -327,6 +350,8 @@ class _DisplayScreenState extends State<DisplayScreen>
         _activeServer = server;
         _stage = StageState.connecting;
         _hasVideoFrames = false;
+        _desktopUpdateReadyVersion = null;
+        _applyingDesktopUpdate = false;
         _showHud = true;
         _statusText = '正在连接 ${server.name} (${server.host}:${server.port})...';
       });
@@ -406,7 +431,6 @@ class _DisplayScreenState extends State<DisplayScreen>
       final offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
 
-      // Wait up to 300ms for local host ICE candidates so non-trickle WHEP SDP contains them
       await Future.any([
         gatherCompleter.future,
         Future<void>.delayed(const Duration(milliseconds: 300)),
@@ -429,7 +453,6 @@ class _DisplayScreenState extends State<DisplayScreen>
 
       await pc.setRemoteDescription(RTCSessionDescription(res.body, 'answer'));
 
-      // Persist working endpoint only for real LAN / manual addresses (not emulator alias)
       if (server.host != '10.0.2.2' && server.host != '127.0.0.1') {
         SharedPreferences.getInstance().then((prefs) {
           prefs.setString(kPrefLastEndpoint, server.key);
@@ -461,9 +484,10 @@ class _DisplayScreenState extends State<DisplayScreen>
         final data = jsonDecode(res.body) as Map<String, dynamic>;
         final active = (data['stream_active'] as bool?) ?? false;
         final epoch = (data['stream_epoch'] as num?)?.toInt() ?? 0;
+        final serverProto = (data['protocol_version'] as num?)?.toInt() ?? 1;
+        final desktopUpdateVer = data['update_ready_version'] as String?;
 
         if (_lastServerEpoch != -1 && epoch != _lastServerEpoch && active) {
-          // OBS restarted streaming; verify resolution / refresh state smoothly
           _lastServerEpoch = epoch;
         } else {
           _lastServerEpoch = epoch;
@@ -474,7 +498,11 @@ class _DisplayScreenState extends State<DisplayScreen>
 
         setState(() {
           _obsStreamActiveOnServer = active;
-          if (active && w > 0 && h > 0) {
+          _desktopUpdateReadyVersion = desktopUpdateVer;
+          if (serverProto > kClientProtocolVersion) {
+            _statusText = '桌面端协议已升级，请点击更新手机 App';
+            _showHud = true;
+          } else if (active && w > 0 && h > 0) {
             if (!_hasVideoFrames) {
               _hasVideoFrames = true;
               _scheduleHudAutoHide();
@@ -489,9 +517,34 @@ class _DisplayScreenState extends State<DisplayScreen>
         });
       }
     } catch (_) {
-      // Server stopped responding -> reconnect or go back to discovery
       _scheduleReconnect(server, '桌面服务端断开，正在重连...');
     }
+  }
+
+  Future<void> _installMobileAppUpdate() async {
+    if (_readyAppUpdate == null) return;
+    try {
+      await _appUpdater.installReadyUpdate();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('拉起安装器失败: $e')));
+    }
+  }
+
+  Future<void> _triggerDesktopServerUpdate() async {
+    final server = _activeServer;
+    if (server == null || _applyingDesktopUpdate) return;
+    setState(() {
+      _applyingDesktopUpdate = true;
+      _statusText = '正在重启升级桌面端至 v$_desktopUpdateReadyVersion...';
+    });
+    try {
+      await http
+          .post(server.applyDesktopUpdateUri)
+          .timeout(const Duration(seconds: 3));
+    } catch (_) {}
+    _scheduleReconnect(server, '桌面端正在重启升级，即将自动恢复连接...');
   }
 
   void _scheduleReconnect(DiscoveredServer server, String reason) {
@@ -522,9 +575,9 @@ class _DisplayScreenState extends State<DisplayScreen>
     });
   }
 
-  void _scheduleHudAutoHide() {
+  void _scheduleHudAutoHide({int delayMs = 2800}) {
     _hudAutoHideTimer?.cancel();
-    _hudAutoHideTimer = Timer(const Duration(milliseconds: 2800), () {
+    _hudAutoHideTimer = Timer(Duration(milliseconds: delayMs), () {
       if (!_disposed && _stage == StageState.playing && mounted) {
         setState(() {
           _showHud = false;
@@ -651,6 +704,8 @@ class _DisplayScreenState extends State<DisplayScreen>
   void dispose() {
     _disposed = true;
     WidgetsBinding.instance.removeObserver(this);
+    _appUpdater.readyUpdate.removeListener(_onAppUpdateReady);
+    _appUpdater.dispose();
     _probeTimer?.cancel();
     _infoPollTimer?.cancel();
     _hudAutoHideTimer?.cancel();
@@ -679,7 +734,6 @@ class _DisplayScreenState extends State<DisplayScreen>
         child: Stack(
           fit: StackFit.expand,
           children: [
-            // Layer 1: Fullscreen Hardware-Decoded WebRTC Video
             if (_rendererReady)
               AnimatedOpacity(
                 opacity: showVideo ? 1.0 : 0.0,
@@ -692,11 +746,7 @@ class _DisplayScreenState extends State<DisplayScreen>
                   filterQuality: FilterQuality.medium,
                 ),
               ),
-
-            // Layer 2: Waiting / Discovery Center Card (only visible when video isn't actively playing)
             if (!showVideo) _buildWaitingPlaceholder(),
-
-            // Layer 3: Auto-hiding Minimal Floating HUD
             AnimatedPositioned(
               duration: const Duration(milliseconds: 220),
               curve: Curves.easeOutCubic,
@@ -714,10 +764,12 @@ class _DisplayScreenState extends State<DisplayScreen>
   Widget _buildWaitingPlaceholder() {
     final server = _activeServer;
     final servers = _discovered.values.toList();
+    final appUpdate = _readyAppUpdate;
+    final desktopUpdate = _desktopUpdateReadyVersion;
 
     return Center(
       child: Container(
-        constraints: const BoxConstraints(maxWidth: 460),
+        constraints: const BoxConstraints(maxWidth: 480),
         margin: const EdgeInsets.symmetric(horizontal: 24),
         padding: const EdgeInsets.all(24),
         decoration: BoxDecoration(
@@ -742,7 +794,7 @@ class _DisplayScreenState extends State<DisplayScreen>
             Text(
               _stage == StageState.waitingForObsStream
                   ? '已自动连接到桌面端 (${server?.name ?? ""})'
-                  : 'OBS 局域网低延迟副屏',
+                  : 'OBS 局域网低延迟副屏 (v${_appUpdater.currentVersion})',
               style: const TextStyle(
                 fontSize: 17,
                 fontWeight: FontWeight.w600,
@@ -762,6 +814,26 @@ class _DisplayScreenState extends State<DisplayScreen>
               ),
               textAlign: TextAlign.center,
             ),
+            if (appUpdate != null && appUpdate.apkPath != null) ...[
+              const SizedBox(height: 14),
+              FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xFF16A34A),
+                  foregroundColor: Colors.white,
+                ),
+                onPressed: _installMobileAppUpdate,
+                icon: const Icon(Icons.system_update, size: 18),
+                label: Text('App 新版 v${appUpdate.version} 已下载就绪 · 立即更新'),
+              ),
+            ],
+            if (desktopUpdate != null && !_applyingDesktopUpdate) ...[
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                onPressed: _triggerDesktopServerUpdate,
+                icon: const Icon(Icons.restart_alt, size: 18),
+                label: Text('桌面端新版 v$desktopUpdate 已就绪 · 点击重启更新'),
+              ),
+            ],
             if (servers.length > 1) ...[
               const SizedBox(height: 14),
               Wrap(
@@ -794,6 +866,7 @@ class _DisplayScreenState extends State<DisplayScreen>
                   onPressed: () {
                     _startMdnsDiscovery();
                     _probeOnce();
+                    _appUpdater.checkAndStageSilently();
                   },
                   icon: const Icon(Icons.refresh, size: 16),
                   label: const Text('重新扫描'),
@@ -813,6 +886,9 @@ class _DisplayScreenState extends State<DisplayScreen>
       StageState.connecting || StageState.searching => const Color(0xFFF59E0B),
       StageState.reconnecting => const Color(0xFFEF4444),
     };
+
+    final appUpdate = _readyAppUpdate;
+    final desktopUpdate = _desktopUpdateReadyVersion;
 
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -851,53 +927,98 @@ class _DisplayScreenState extends State<DisplayScreen>
           ),
         ),
         const SizedBox(width: 8),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-          decoration: BoxDecoration(
-            color: Colors.black.withValues(alpha: 0.68),
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(color: Colors.white12),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              IconButton(
-                visualDensity: VisualDensity.compact,
-                tooltip: _fillCover ? '切换为完整比例 (双击屏幕)' : '切换为无黑边铺满 (双击屏幕)',
-                onPressed: _toggleFillMode,
-                icon: Icon(
-                  _fillCover ? Icons.fit_screen : Icons.aspect_ratio,
-                  size: 19,
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (appUpdate != null && appUpdate.apkPath != null) ...[
+              FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xFF16A34A),
+                  foregroundColor: Colors.white,
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
+                  ),
+                ),
+                onPressed: _installMobileAppUpdate,
+                icon: const Icon(Icons.system_update, size: 16),
+                label: Text(
+                  '立即更新 v${appUpdate.version}',
+                  style: const TextStyle(fontSize: 12),
                 ),
               ),
-              IconButton(
-                visualDensity: VisualDensity.compact,
-                tooltip: _audioMuted ? '取消静音' : '静音',
-                onPressed: _toggleAudioMute,
-                icon: Icon(
-                  _audioMuted ? Icons.volume_off : Icons.volume_up,
-                  size: 19,
-                ),
-              ),
-              IconButton(
-                visualDensity: VisualDensity.compact,
-                tooltip: _landscapeLocked ? '已锁定横屏 (点击允许竖屏)' : '自由旋转 (点击锁定横屏)',
-                onPressed: _toggleOrientationLock,
-                icon: Icon(
-                  _landscapeLocked
-                      ? Icons.screen_lock_landscape
-                      : Icons.screen_rotation,
-                  size: 19,
-                ),
-              ),
-              IconButton(
-                visualDensity: VisualDensity.compact,
-                tooltip: '手动输入服务端 IP',
-                onPressed: _showManualConnectDialog,
-                icon: const Icon(Icons.lan_outlined, size: 19),
-              ),
+              const SizedBox(width: 8),
             ],
-          ),
+            if (desktopUpdate != null && !_applyingDesktopUpdate) ...[
+              FilledButton.tonalIcon(
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
+                  ),
+                ),
+                onPressed: _triggerDesktopServerUpdate,
+                icon: const Icon(Icons.restart_alt, size: 16),
+                label: Text(
+                  '更新桌面端 v$desktopUpdate',
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ),
+              const SizedBox(width: 8),
+            ],
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.68),
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: Colors.white12),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    tooltip: _fillCover ? '切换为完整比例 (双击屏幕)' : '切换为无黑边铺满 (双击屏幕)',
+                    onPressed: _toggleFillMode,
+                    icon: Icon(
+                      _fillCover ? Icons.fit_screen : Icons.aspect_ratio,
+                      size: 19,
+                    ),
+                  ),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    tooltip: _audioMuted ? '取消静音' : '静音',
+                    onPressed: _toggleAudioMute,
+                    icon: Icon(
+                      _audioMuted ? Icons.volume_off : Icons.volume_up,
+                      size: 19,
+                    ),
+                  ),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    tooltip: _landscapeLocked
+                        ? '已锁定横屏 (点击允许竖屏)'
+                        : '自由旋转 (点击锁定横屏)',
+                    onPressed: _toggleOrientationLock,
+                    icon: Icon(
+                      _landscapeLocked
+                          ? Icons.screen_lock_landscape
+                          : Icons.screen_rotation,
+                      size: 19,
+                    ),
+                  ),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    tooltip: '手动输入服务端 IP',
+                    onPressed: _showManualConnectDialog,
+                    icon: const Icon(Icons.lan_outlined, size: 19),
+                  ),
+                ],
+              ),
+            ),
+          ],
         ),
       ],
     );
