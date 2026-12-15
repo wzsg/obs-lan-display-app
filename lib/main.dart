@@ -626,12 +626,7 @@ class _DisplayScreenState extends State<DisplayScreen>
             ? (int.tryParse(parts[1].trim()) ?? kDefaultServerPort)
             : kDefaultServerPort;
         _connectToServer(
-          DiscoveredServer(
-            name: host,
-            host: host,
-            port: port,
-            source: '手动指定',
-          ),
+          DiscoveredServer(name: host, host: host, port: port, source: '手动指定'),
         );
       }
     }
@@ -708,10 +703,7 @@ class _DisplayScreenState extends State<DisplayScreen>
               top: _showHud ? 14 : -90,
               left: 16,
               right: 16,
-              child: SafeArea(
-                bottom: false,
-                child: _buildTopHud(),
-              ),
+              child: SafeArea(bottom: false, child: _buildTopHud()),
             ),
           ],
         ),
