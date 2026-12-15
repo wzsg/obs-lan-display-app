@@ -14,10 +14,14 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 const String kMdnsServiceType = '_obsdisplay._tcp';
 const int kDefaultServerPort = 8080;
 const String kPrefLastEndpoint = 'last_server_endpoint';
+const String kPrefFillCover = 'pref_fill_cover';
 
-void main() {
+void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+  await SystemChrome.setPreferredOrientations(const [
+    DeviceOrientation.portraitUp,
+  ]);
   runApp(const ObsLanDisplayApp());
 }
 
@@ -111,7 +115,7 @@ class _DisplayScreenState extends State<DisplayScreen>
 
   bool _fillCover = false;
   bool _audioMuted = true;
-  bool _landscapeLocked = true;
+  bool _portraitLocked = true;
   bool _showHud = true;
 
   Timer? _probeTimer;
@@ -147,6 +151,16 @@ class _DisplayScreenState extends State<DisplayScreen>
   }
 
   Future<void> _boot() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final savedFill = prefs.getBool(kPrefFillCover);
+      if (savedFill != null && !_disposed) {
+        setState(() {
+          _fillCover = savedFill;
+        });
+      }
+    } catch (_) {}
+
     await _renderer.initialize();
     _renderer.onResize = () {
       if (_disposed) return;
@@ -172,14 +186,12 @@ class _DisplayScreenState extends State<DisplayScreen>
 
   void _applyImmersiveAndOrientation() {
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
-    if (_landscapeLocked) {
+    if (_portraitLocked) {
       SystemChrome.setPreferredOrientations(const [
-        DeviceOrientation.landscapeLeft,
-        DeviceOrientation.landscapeRight,
+        DeviceOrientation.portraitUp,
       ]);
     } else {
       SystemChrome.setPreferredOrientations(const [
-        DeviceOrientation.portraitUp,
         DeviceOrientation.landscapeLeft,
         DeviceOrientation.landscapeRight,
       ]);
@@ -638,6 +650,9 @@ class _DisplayScreenState extends State<DisplayScreen>
       _fillCover = !_fillCover;
       _showHud = true;
     });
+    SharedPreferences.getInstance().then((prefs) {
+      prefs.setBool(kPrefFillCover, _fillCover);
+    });
     if (_stage == StageState.playing) _scheduleHudAutoHide();
   }
 
@@ -655,7 +670,7 @@ class _DisplayScreenState extends State<DisplayScreen>
 
   void _toggleOrientationLock() {
     setState(() {
-      _landscapeLocked = !_landscapeLocked;
+      _portraitLocked = !_portraitLocked;
     });
     _applyImmersiveAndOrientation();
     if (_stage == StageState.playing) _scheduleHudAutoHide();
@@ -805,9 +820,9 @@ class _DisplayScreenState extends State<DisplayScreen>
             AnimatedPositioned(
               duration: const Duration(milliseconds: 220),
               curve: Curves.easeOutCubic,
-              top: _showHud ? 14 : -90,
-              left: 16,
-              right: 16,
+              top: _showHud ? 12 : -150,
+              left: 12,
+              right: 12,
               child: SafeArea(bottom: false, child: _buildTopHud()),
             ),
           ],
@@ -944,89 +959,61 @@ class _DisplayScreenState extends State<DisplayScreen>
 
     final appUpdate = _readyAppUpdate;
     final desktopUpdate = _desktopUpdateReadyVersion;
+    final hasUpdatePills =
+        (appUpdate != null && appUpdate.apkPath != null) ||
+        (desktopUpdate != null && !_applyingDesktopUpdate);
 
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Flexible(
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            decoration: BoxDecoration(
-              color: Colors.black.withValues(alpha: 0.68),
-              borderRadius: BorderRadius.circular(999),
-              border: Border.all(color: Colors.white12),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: 8,
-                  height: 8,
-                  decoration: BoxDecoration(
-                    color: dotColor,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Flexible(
-                  child: Text(
-                    _activeServer != null
-                        ? '${_activeServer!.name} (${_activeServer!.source}) · $_statusText'
-                        : _statusText,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 12.5, color: Colors.white),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(width: 8),
         Row(
-          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            if (appUpdate != null && appUpdate.apkPath != null) ...[
-              FilledButton.icon(
-                style: FilledButton.styleFrom(
-                  backgroundColor: const Color(0xFF16A34A),
-                  foregroundColor: Colors.white,
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 6,
-                  ),
+            Flexible(
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 11,
+                  vertical: 8,
                 ),
-                onPressed: _installMobileAppUpdate,
-                icon: const Icon(Icons.system_update, size: 16),
-                label: Text(
-                  '立即更新 v${appUpdate.version}',
-                  style: const TextStyle(fontSize: 12),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.72),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: Colors.white12),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 8,
+                      height: 8,
+                      decoration: BoxDecoration(
+                        color: dotColor,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 7),
+                    Flexible(
+                      child: Text(
+                        _activeServer != null
+                            ? '${_activeServer!.name} · $_statusText'
+                            : _statusText,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              const SizedBox(width: 8),
-            ],
-            if (desktopUpdate != null && !_applyingDesktopUpdate) ...[
-              FilledButton.tonalIcon(
-                style: FilledButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 6,
-                  ),
-                ),
-                onPressed: _triggerDesktopServerUpdate,
-                icon: const Icon(Icons.restart_alt, size: 16),
-                label: Text(
-                  '更新桌面端 v$desktopUpdate',
-                  style: const TextStyle(fontSize: 12),
-                ),
-              ),
-              const SizedBox(width: 8),
-            ],
+            ),
+            const SizedBox(width: 8),
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
               decoration: BoxDecoration(
-                color: Colors.black.withValues(alpha: 0.68),
+                color: Colors.black.withValues(alpha: 0.72),
                 borderRadius: BorderRadius.circular(999),
                 border: Border.all(color: Colors.white12),
               ),
@@ -1039,7 +1026,7 @@ class _DisplayScreenState extends State<DisplayScreen>
                     onPressed: _toggleFillMode,
                     icon: Icon(
                       _fillCover ? Icons.fit_screen : Icons.aspect_ratio,
-                      size: 19,
+                      size: 18,
                     ),
                   ),
                   IconButton(
@@ -1048,33 +1035,77 @@ class _DisplayScreenState extends State<DisplayScreen>
                     onPressed: _toggleAudioMute,
                     icon: Icon(
                       _audioMuted ? Icons.volume_off : Icons.volume_up,
-                      size: 19,
+                      size: 18,
                     ),
                   ),
                   IconButton(
                     visualDensity: VisualDensity.compact,
-                    tooltip: _landscapeLocked
-                        ? '已锁定横屏 (点击允许竖屏)'
-                        : '自由旋转 (点击锁定横屏)',
+                    tooltip: _portraitLocked
+                        ? '当前竖屏 (点击切换横屏)'
+                        : '当前横屏 (点击切换竖屏)',
                     onPressed: _toggleOrientationLock,
                     icon: Icon(
-                      _landscapeLocked
-                          ? Icons.screen_lock_landscape
-                          : Icons.screen_rotation,
-                      size: 19,
+                      _portraitLocked
+                          ? Icons.stay_current_portrait
+                          : Icons.stay_current_landscape,
+                      size: 18,
                     ),
                   ),
                   IconButton(
                     visualDensity: VisualDensity.compact,
                     tooltip: '手动输入服务端 IP',
                     onPressed: _showManualConnectDialog,
-                    icon: const Icon(Icons.lan_outlined, size: 19),
+                    icon: const Icon(Icons.lan_outlined, size: 18),
                   ),
                 ],
               ),
             ),
           ],
         ),
+        if (hasUpdatePills) ...[
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.end,
+            children: [
+              if (appUpdate != null && appUpdate.apkPath != null)
+                FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFF16A34A),
+                    foregroundColor: Colors.white,
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                  ),
+                  onPressed: _installMobileAppUpdate,
+                  icon: const Icon(Icons.system_update, size: 16),
+                  label: Text(
+                    '立即更新 v${appUpdate.version}',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                ),
+              if (desktopUpdate != null && !_applyingDesktopUpdate)
+                FilledButton.tonalIcon(
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                  ),
+                  onPressed: _triggerDesktopServerUpdate,
+                  icon: const Icon(Icons.restart_alt, size: 16),
+                  label: Text(
+                    '更新桌面端 v$desktopUpdate',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                ),
+            ],
+          ),
+        ],
       ],
     );
   }
